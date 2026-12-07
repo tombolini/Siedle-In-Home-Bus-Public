@@ -1,0 +1,5 @@
+This project is derived from "pcb-siedle-bus" by angelnu
+https://github.com/angelnu/esphome/tree/master/devices/pcb-siedle-bus
+(commit 50739e7f05a94358d13d0876354665bbafb9942f), licensed under the
+Apache License, Version 2.0. Modifications are documented in docs/hardware.md, docs/firmware.md
+and in the source files of this release.

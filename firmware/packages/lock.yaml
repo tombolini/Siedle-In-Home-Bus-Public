@@ -1,0 +1,54 @@
+# Optional Home Assistant lock entity. Enable in your top-level device YAML:
+# packages:
+#   entrance_lock: !include packages/lock.yaml
+#
+# Mirrors the door buzzer, like the previous MQTT lock: LOCKED while no door opener
+# telegram is active, UNLOCKED for ${lock_unlocked_seconds} s after any door opener
+# telegram on the bus (Home Assistant, MQTT, web page, auto open, any handset), then
+# LOCKED again. LOCKED right after boot, never unknown. This reflects the buzzer only;
+# the intercom has no bolt or door feedback and cannot lock the mechanical door.
+# Both lock.unlock and lock.open use the same gated/rate-limited opener script.
+substitutions:
+  lock_unlocked_seconds: "5"
+
+globals:
+  - id: entrance_lock_buzzing
+    type: bool
+    restore_value: false
+    initial_value: "false"
+
+lock:
+  - platform: template
+    id: entrance_lock
+    name: Entrance lock
+    lambda: |-
+      return id(entrance_lock_buzzing) ? lock::LOCK_STATE_UNLOCKED : lock::LOCK_STATE_LOCKED;
+    unlock_action:
+      - script.execute:
+          id: open_door
+          reason: remote
+    open_action:
+      - script.execute:
+          id: open_door
+          reason: remote
+    lock_action:
+      - lambda: |-
+          // The latch locks by itself when the buzzer stops; nothing to send.
+          ESP_LOGI("siedle", "Lock requested: latch relocks automatically, no command sent");
+
+event:
+  - id: !extend door_opened
+    on_event:
+      - script.execute: entrance_lock_buzz
+
+script:
+  - id: entrance_lock_buzz
+    mode: restart
+    then:
+      - globals.set:
+          id: entrance_lock_buzzing
+          value: "true"
+      - delay: ${lock_unlocked_seconds}s
+      - globals.set:
+          id: entrance_lock_buzzing
+          value: "false"

@@ -1,0 +1,10 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "TZ=Europe/Berlin node --test tests/test_dashboard.mjs tests/test_dashboard_dom.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "31.0.1"
+  }
+}

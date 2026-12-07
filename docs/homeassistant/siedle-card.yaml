@@ -1,0 +1,23 @@
+# Dashboard > Edit > Add card > Manual. Paste this entire card.
+# Adjust the entity IDs if HA assigned different ones (e.g. a custom device prefix).
+# Uses only built-in cards; no HACS or extra integration required.
+type: vertical-stack
+cards:
+  - type: entities
+    title: Entrance
+    show_header_toggle: false
+    entities:
+      - entity: button.siedle_bus_door_opener
+        name: Open entrance door
+      - entity: switch.siedle_bus_door_opener_enabled
+        name: Remote opening enabled
+      - entity: sensor.siedle_bus_last_opener_result
+        name: Last request
+      - entity: select.siedle_bus_auto_open
+        name: Automatic opening
+  # Every change of "Last activity" is a logbook entry, including door-open reasons.
+  - type: logbook
+    title: Recent activity
+    hours_to_show: 72
+    entities:
+      - sensor.siedle_bus_last_activity

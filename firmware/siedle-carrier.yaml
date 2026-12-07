@@ -1,0 +1,42 @@
+# Firmware for the carrier board (hardware/kicad/siedle-carrier) with a plugged-in
+# Espressif ESP32-DevKitC-32E (ESP32-WROOM-32E, 4 MB flash). Same pins as the original board.
+# Flash the DevKitC over USB BEFORE plugging it onto the carrier, afterwards update via OTA.
+# Documentation: docs/firmware.md
+#
+# Copy this file, the folder packages/ and the folder components/ into the ESPHome config folder.
+substitutions:
+  name: siedle-bus
+  friendly_name: Siedle Bus
+  # Start values for the bus addresses. They can be learned and changed at runtime
+  # (switch "Learn addresses", numbers "Door station address" / "Handset address").
+  door_addr: "0x02"
+  client_1_addr: "0x08"
+  client_1_name: wohnung
+  # WiFi stays off after power-up until the supercap is charged (1.5 F needs about 30 s).
+  wifi_boot_delay_s: "30"
+  timezone: Europe/Berlin
+  # Time server. Default is pool.ntp.org; use your router or a local server by uncommenting, e.g.
+  # ntp_server: fritz.box   (FRITZ!Box: Heimnetz > Netzwerk > Netzwerkeinstellungen > Zeitserver)
+  # MQTT (only used by packages/mqtt.yaml): topic prefix and Home Assistant MQTT discovery.
+  # Using MQTT and the Home Assistant API at the same time: set mqtt_discovery to "false",
+  # otherwise every entity shows up twice in Home Assistant.
+  mqtt_prefix: siedle-bus
+  mqtt_discovery: "true"
+
+packages:
+  # Bus, door opener, auto open, counters, WiFi, OTA. Always needed.
+  core: !include packages/core.yaml
+  # Connection to Home Assistant. Choose one or both, comment out the other with #.
+  homeassistant: !include packages/homeassistant.yaml
+  # Optional Home Assistant lock entity: Locked, Unlocked for 5 s while the door buzzer runs.
+  entrance_lock: !include packages/lock.yaml
+  # Optional stairwell light button (Treppenhauslicht), only if your building has one.
+  # light: !include packages/light.yaml
+  # mqtt: !include packages/mqtt.yaml
+  # Web page with all entities and the live log at http://siedle-bus.local,
+  # also reachable on the fallback hotspot at http://192.168.4.1
+  webserver: !include packages/webserver.yaml
+  # Optional password for the web page (browser login dialog, HTTP Digest Auth). Needs web_username
+  # and web_password in secrets.yaml and only works together with the webserver package above.
+  # To run without any web page, comment out both webserver lines; Home Assistant and MQTT keep working.
+  # webserver_auth: !include packages/webserver_auth.yaml

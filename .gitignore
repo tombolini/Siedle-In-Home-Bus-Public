@@ -1,0 +1,16 @@
+firmware/secrets.yaml
+.esphome/
+*-backups/
+fp-info-cache
+*.kicad_prl.lck
+
+# Local credentials, build products and device exports are never release content.
+**/secrets.yaml
+**/.esphome/
+node_modules/
+__pycache__/
+*.py[cod]
+*.bin
+*.kicad_prl
+**/siedle-diagnose*.json
+**/siedle-einstellungen*.json

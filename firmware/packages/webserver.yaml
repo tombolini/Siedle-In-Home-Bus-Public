@@ -1,0 +1,194 @@
+# Custom entrance dashboard at http://<name>.local with live activity and all device controls.
+# Included by siedle-carrier.yaml. Costs a little RAM; no extra current while nobody has the page open.
+# Also works on the fallback hotspot (http://192.168.4.1), see docs/firmware.md.
+esphome:
+  includes:
+    - <esphome/components/siedle_inhome_bus/DashboardAssets.h>
+  on_boot:
+    # Register before ESPHome's root handler (priority 249), so icon links exist
+    # in the initial HTML, including for non-JavaScript reverse-proxy dashboards.
+    - priority: 600
+      then:
+        - lambda: |-
+            esphome::siedle_inhome_bus::dashboard_assets::register_dashboard_assets(
+              []() { return id(siedle_bus).history; },
+              []() {
+                esphome::json::JsonBuilder builder;
+                auto root = builder.root();
+                root["uptime"] = static_cast<uint32_t>(esp_timer_get_time() / 1000000);
+                root["free_heap"] = esp_get_free_heap_size();
+                root["minimum_free_heap"] = esp_get_minimum_free_heap_size();
+                root["bus_timer_start_errors"] = id(siedle_bus).get_timer_start_error_count();
+                root["boot_count"] = id(siedle_bus).get_boot_count();
+                root["reset_reason"] = static_cast<unsigned>(esp_reset_reason());
+                root["wifi_disconnects"] = id(network_health).wifi_disconnects();
+                root["api_disconnects"] = id(network_health).api_disconnects();
+                root["brownout_resets"] = id(brownout_resets);
+                #ifdef USE_API
+                root["api_enabled"] = true;
+                #else
+                root["api_enabled"] = false;
+                #endif
+                char dns[esphome::network::IP_ADDRESS_BUFFER_SIZE];
+                wifi::global_wifi_component->get_dns_address(0).str_to(dns);
+                root["dns1"] = dns;
+                wifi::global_wifi_component->get_dns_address(1).str_to(dns);
+                root["dns2"] = dns;
+                auto states = root["states"].to<JsonObject>();
+                auto text = [&](const char *key, const std::string &value) {
+                  auto state = states[key].to<JsonObject>(); state["state"] = value; state["value"] = value;
+                };
+                auto number = [&](const char *key, uint32_t value) {
+                  auto state = states[key].to<JsonObject>(); state["state"] = std::to_string(value); state["value"] = value;
+                };
+                text("text_sensor/Last ring", id(last_ring).state);
+                text("text_sensor/Last door open", id(last_door_open).state);
+                text("text_sensor/Last activity", id(last_activity).state);
+                text("text_sensor/Firmware version", "1.0.0");
+                number("sensor/Rings today", id(rings_today));
+                number("sensor/Rings total", id(rings_total));
+                number("sensor/Door opens total", id(door_opens_total));
+                auto boolean = [&](const char *key, bool value) {
+                  auto state = states[key].to<JsonObject>(); state["state"] = value ? "ON" : "OFF"; state["value"] = value;
+                };
+                if (id(door_opener_enabled).has_state()) boolean("switch/Door opener enabled", id(door_opener_enabled).state);
+                if (id(hotspot_door_access).has_state()) boolean("switch/Door opener via hotspot", id(hotspot_door_access).state);
+                auto mode = id(auto_open_mode).active_index();
+                const char *modes[] = {"Off", "Once", "Party", "Schedule"};
+                if (mode.has_value() && *mode < 4) text("select/Auto open", modes[*mode]);
+                text("text_sensor/Auto open status", id(siedle_bus).get_auto_status());
+                if (id(auto_expires).has_state()) text("text_sensor/Auto open expires", id(auto_expires).state);
+                if (id(auto_remaining).has_state()) number("sensor/Auto open remaining", id(auto_remaining).state);
+                if (mode.has_value() && *mode == 2 && id(party_duration).has_state()) number("number/Party mode duration", id(party_duration).state);
+                if (mode.has_value() && *mode == 1 && id(once_timeout).has_state()) number("number/Once mode timeout", id(once_timeout).state);
+                text("text_sensor/Fallback WiFi SSID", id(fallback_ssid_sensor).state);
+                boolean("binary_sensor/Clock valid", id(sntp_time).now().is_valid());
+                #ifdef USE_API
+                boolean("binary_sensor/API connected", api::global_api_server && api::global_api_server->is_connected_with_state_subscription());
+                #endif
+                auto data = builder.serialize();
+                return std::string(data.c_str());
+              });
+
+web_server:
+  port: 80
+  # Keep firmware uploads password-protected through native ESPHome OTA.
+  ota: false
+  version: 3
+  # Replace the stock frontend with small, self-contained assets served from flash.
+  # local:true embeds ESPHome's stock app and would bypass these includes.
+  local: false
+  js_url: ""
+  css_url: ""
+  # Resolve beside this package, including when loaded from Git (ESPHome 2026.11+).
+  js_include: dashboard.js
+  css_include: dashboard.css
+  # No live log on the page: keeps the radio quiet while the page is open
+  # (the log is still available in the ESPHome Device Builder)
+  log: false
+  # Local-network dashboard; fallback WiFi remains password-protected.
+
+  sorting_groups:
+    - id: group_controls
+      name: Entrance controls
+      sorting_weight: 10
+    - id: group_activity
+      name: Recent activity (newest first)
+      sorting_weight: 20
+    - id: group_setup
+      name: Setup and addresses
+      sorting_weight: 30
+    - id: group_technical
+      name: Technical bus log
+      sorting_weight: 80
+
+# Presentation metadata lives here so core also builds without the webserver.
+button:
+  - id: !extend door_opener_button
+    web_server:
+      sorting_group_id: group_controls
+      sorting_weight: 10
+  - id: !extend reset_brownout_counter
+    web_server:
+      sorting_group_id: group_setup
+      sorting_weight: 90
+switch:
+  - id: !extend door_opener_enabled
+    web_server:
+      sorting_group_id: group_controls
+      sorting_weight: 20
+  - id: !extend learn_addresses
+    web_server:
+      sorting_group_id: group_setup
+      sorting_weight: 10
+  - id: !extend hotspot_door_access
+    web_server:
+      sorting_group_id: group_setup
+      sorting_weight: 40
+select:
+  - id: !extend auto_open_mode
+    web_server:
+      sorting_group_id: group_controls
+      sorting_weight: 50
+number:
+  - id: !extend door_station_address
+    web_server:
+      sorting_group_id: group_setup
+      sorting_weight: 20
+  - id: !extend handset_address_number
+    web_server:
+      sorting_group_id: group_setup
+      sorting_weight: 30
+  - id: !extend ring_command_number
+    web_server:
+      sorting_group_id: group_setup
+      sorting_weight: 35
+event:
+  - id: !extend door_opened
+    web_server:
+      sorting_group_id: group_technical
+      sorting_weight: 90
+text_sensor:
+  - id: !extend last_opener_result
+    web_server:
+      sorting_group_id: group_controls
+      sorting_weight: 30
+  - id: !extend last_activity
+    web_server:
+      sorting_group_id: group_activity
+      sorting_weight: 10
+  - id: !extend telegram_log
+    web_server:
+      sorting_group_id: group_technical
+      sorting_weight: 20
+  - id: !extend last_telegram
+    web_server:
+      sorting_group_id: group_technical
+      sorting_weight: 10
+  - id: !extend ring_pattern
+    web_server:
+      sorting_group_id: group_technical
+      sorting_weight: 40
+  - id: !extend ring_history
+    web_server:
+      sorting_group_id: group_technical
+      sorting_weight: 50
+
+# The captive portal may still offer recovery OTA on the password-protected fallback WLAN.
+ota:
+  - platform: web_server
+    on_begin:
+      - script.stop: auto_open
+      - lambda: |-
+          id(siedle_bus).set_send_enabled(false);
+          id(siedle_bus).save_history(true);
+    on_error:
+      - lambda: id(siedle_bus).set_send_enabled(true);
+    on_abort:
+      - lambda: id(siedle_bus).set_send_enabled(true);
+
+# Populate a thread-safe startup snapshot independently of slow diagnostic sensor intervals.
+interval:
+  - interval: 1s
+    then:
+      - lambda: esphome::siedle_inhome_bus::dashboard_assets::refresh_dashboard_status();

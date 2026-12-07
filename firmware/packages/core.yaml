@@ -1,0 +1,1450 @@
+# Core of the Siedle In-Home bus firmware. Included by siedle-carrier.yaml.
+# Works with packages/homeassistant.yaml, packages/mqtt.yaml or both.
+substitutions:
+  name: siedle-bus
+  friendly_name: Siedle Bus
+  door_addr: "0x02"
+  client_1_addr: "0x08"
+  client_1_name: wohnung
+  wifi_boot_delay_s: "30"
+  timezone: Europe/Berlin
+  # Time server (SNTP). Public default; override in siedle-carrier.yaml, e.g. with your router
+  # ("fritz.box" if the FRITZ!Box acts as time server). Without any time source only timestamps,
+  # "Rings today" and the auto open schedule are missing; Home Assistant is a second source.
+  ntp_server: pool.ntp.org
+  # 80 MHz draws noticeably less current than 240 MHz and is fast enough for the bus timing
+  cpu_frequency: 80MHZ
+  flash_size: 4MB
+  # Hold time of the Doorbell binary_sensor after the last ring telegram
+  bell_key_delay: 1000ms
+  # Ring telegrams closer together than this count as one ring (door stations repeat telegrams)
+  ring_debounce_ms: "5000"
+  # Minimum time between two door opener telegrams, whatever triggers them
+  door_open_min_interval_ms: "3000"
+  # Auto open: wait after the ring before opening, so it does not happen in the middle of the ring
+  auto_open_delay: 2s
+  # Ring pattern ends after this much silence (all ring telegrams, before debouncing)
+  ring_pattern_gap_ms: "3000"
+  # Update interval of the diagnostic sensors. Longer means fewer WiFi transmissions.
+  diag_interval: 300s
+  # Bus commands (docs/collected-commands.md)
+  cmd_ring: "0x09"
+  cmd_door_open: "0x0C"
+  cmd_light: "0x2C"
+  light_addr: "0x00"
+
+esphome:
+  min_version: 2026.11.0
+  includes:
+    - <esphome/components/siedle_inhome_bus/NetworkHealth.h>
+  name: ${name}
+  friendly_name: ${friendly_name}
+  project:
+    name: tombolini.siedle-in-home-bus
+    version: "1.0.0"
+  on_boot:
+    - priority: 600
+      then:
+        # Count brownout resets: a rising counter means the bus cannot supply the ESP32
+        - lambda: |-
+            if (esp_reset_reason() == ESP_RST_BROWNOUT) {
+              id(brownout_resets) += 1;
+              brownout_resets->update();
+              global_preferences->sync();
+            }
+    - priority: -100
+      then:
+        - lambda: |-
+            id(bell).publish_state(false);
+            id(other_ring).publish_state(false);
+            id(door_station_address).publish_state(id(door_address));
+            id(handset_address_number).publish_state(id(handset_address));
+            id(ring_command_number).publish_state(id(ring_command));
+            id(rings_today_sensor).publish_state(id(rings_today));
+            id(rings_total_sensor).publish_state(id(rings_total));
+            id(door_opens_total_sensor).publish_state(id(door_opens_total));
+            id(siedle_bus).restore_history();
+            id(boot_count_sensor).publish_state(id(siedle_bus).get_boot_count());
+            id(firmware_version_sensor).publish_state("1.0.0");
+            id(fallback_ssid_sensor).publish_state("${friendly_name} Fallback");
+            id(fallback_password_sensor).publish_state(id(siedle_bus).get_ui_fallback_password());
+            id(opener_result_code_sensor).publish_state(id(door_opener_enabled).state ? "ready" : "disabled");
+            id(siedle_bus).set_auto_policy([]() -> const char * {
+              auto idx = id(auto_open_mode).active_index();
+              auto now = id(sntp_time).now();
+              uint8_t days = (id(auto_monday).state ? 1 : 0) | (id(auto_tuesday).state ? 2 : 0) |
+                (id(auto_wednesday).state ? 4 : 0) | (id(auto_thursday).state ? 8 : 0) |
+                (id(auto_friday).state ? 16 : 0) | (id(auto_saturday).state ? 32 : 0) | (id(auto_sunday).state ? 64 : 0);
+              return id(auto_runtime).status(idx.value_or(0), id(door_opener_enabled).state, now.is_valid(),
+                now.day_of_week, now.hour * 60 + now.minute, days,
+                id(auto_open_from).hour * 60 + id(auto_open_from).minute,
+                id(auto_open_until).hour * 60 + id(auto_open_until).minute,
+                id(auto_second_window).state,
+                id(auto_open_from_2).hour * 60 + id(auto_open_from_2).minute,
+                id(auto_open_until_2).hour * 60 + id(auto_open_until_2).minute, millis(),
+                wifi::global_wifi_component->is_connected() || id(hotspot_door_access).state);
+            });
+            id(siedle_bus).set_auto_send_guard([](){return std::string(id(siedle_bus).get_auto_status()) == "armed";});
+            id(siedle_bus).set_opener_access_guard([](){return wifi::global_wifi_component->is_connected() || id(hotspot_door_access).state;});
+            id(siedle_bus).set_opener_command(${cmd_door_open});
+            id(siedle_bus).set_opener_min_interval(${door_open_min_interval_ms});
+            id(siedle_bus).set_opener_enabled(id(door_opener_enabled).state);
+            id(last_opener_result).publish_state(id(door_opener_enabled).state ? "Ready" : "Disabled - enable Door opener enabled");
+            id(last_activity).publish_state(id(siedle_bus).history.size() >= 1 ? id(siedle_bus).history.at(0) : "No activity since restart");
+            // One-shot and party mode never survive a restart
+            auto idx = id(auto_open_mode).active_index();
+            if (idx.has_value() && (*idx == 1 || *idx == 2)) {
+              ESP_LOGW("siedle", "Auto open mode reset to Off after restart");
+              id(auto_open_mode).make_call().set_index(0).perform();
+            }
+        - script.execute: refresh_auto_state
+        - script.execute: refresh_history_pages
+        - script.execute: publish_ring_times
+        - lambda: |-
+            id(add_activity_note).execute(std::string("Device restarted"),
+              std::string("reset=") + std::to_string(static_cast<unsigned>(esp_reset_reason())) +
+              ", boot=" + std::to_string(id(siedle_bus).get_boot_count()));
+            id(siedle_bus).save_history(true);
+        - script.execute: wifi_delayed_start
+
+esp32:
+  variant: esp32
+  flash_size: ${flash_size}
+  cpu_frequency: ${cpu_frequency}
+  # ESPHome already defaults to 5s; keep the main-loop watchdog explicit.
+  watchdog_timeout: 5s
+  framework:
+    type: esp-idf
+    advanced:
+      minimum_chip_revision: "3.0"
+      sram1_as_iram: true
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+
+logger:
+  level: DEBUG
+
+preferences:
+  # Counters and settings are written to flash at most every 5 min (saves flash wear)
+  flash_write_interval: 5min
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+    # No bus telegrams while the flash is being written
+    on_begin:
+      - script.stop: auto_open
+      - lambda: |-
+          id(siedle_bus).set_send_enabled(false);
+          id(siedle_bus).save_history(true);
+    on_error:
+      - lambda: id(siedle_bus).set_send_enabled(true);
+    on_abort:
+      - lambda: id(siedle_bus).set_send_enabled(true);
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Do not start the radio at boot, wifi_delayed_start switches it on once the supercap is charged
+  enable_on_boot: false
+  # Bus power is limited (actual budget unmeasured), keep the radio in power save
+  power_save_mode: light
+  # Own access point if the home WiFi cannot be reached for 2 min (set WiFi credentials via browser)
+  ap:
+    ssid: ${friendly_name} Fallback
+    password: !secret fallback_ap_password
+    ap_timeout: 2min
+
+captive_portal:
+
+safe_mode:
+  # Boot loop detection runs without our on_boot, so start WiFi here as well (after the charge delay)
+  on_safe_mode:
+    - delay: ${wifi_boot_delay_s}s
+    - wifi.enable:
+
+debug:
+  update_interval: ${diag_interval}
+
+time:
+  # Needed for timestamps and schedules. SNTP uses the configured server; Home Assistant
+  # can supply a second time source. Both update the same system clock.
+  - platform: sntp
+    id: sntp_time
+    timezone: ${timezone}
+    servers:
+      - ${ntp_server}
+    on_time:
+      - seconds: 0
+        minutes: 0
+        hours: 0
+        then:
+          - script.execute: reset_rings_today
+    on_time_sync:
+      - lambda: |-
+          id(last_clock_sync_ms) = millis();
+          id(auto_runtime).clock_updated();
+      - script.execute: refresh_auto_state
+      - script.execute: reset_rings_today
+
+globals:
+  - id: network_health
+    type: siedle_inhome_bus::NetworkHealth
+  - id: auto_runtime
+    type: siedle_inhome_bus::AutomationPolicy
+  - id: auto_metrics_revision
+    type: uint32_t
+    initial_value: "0"
+  - id: last_clock_sync_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: brownout_resets
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  # Bus addresses, learned or set via the number entities, survive reboots
+  - id: door_address
+    type: uint8_t
+    restore_value: true
+    initial_value: ${door_addr}
+  - id: handset_address
+    type: uint8_t
+    restore_value: true
+    initial_value: ${client_1_addr}
+  # Ring command (0x09 on most installations, 0x31 seen on one). The substitution cmd_ring is only the start
+  # value; the number entity "Ring command" changes it at runtime and the value survives reboots.
+  - id: ring_command
+    type: uint8_t
+    restore_value: true
+    initial_value: ${cmd_ring}
+  - id: rings_total
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: rings_today
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  # Day of rings_today as year * 1000 + day of year
+  - id: rings_day
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: door_opens_total
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: last_ring_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: last_open_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: last_neighbour_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: last_neighbour_dst
+    type: int
+    initial_value: "-1"
+  # Why the next door opener telegram is sent (event type of "Door opened")
+  - id: pending_open_reason
+    type: std::string
+  # Optional free-text reason of a door opening (Home Assistant action open_door_with_reason).
+  # open_note_request: handed to the next open_door run; pending_open_note: waits for the bus.
+  - id: open_note_request
+    type: std::string
+  - id: pending_open_note
+    type: std::string
+  # Last ring / last door open (UTC seconds) and the last 5 rings, newest first
+  # (bit i of ring_history_other: ring i came from another station). Survive reboots and updates.
+  - id: last_ring_utc
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: last_door_open_utc
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: ring_history_utc
+    type: std::array<uint32_t, 5>
+    restore_value: true
+    initial_value: "std::array<uint32_t, 5>{}"
+  - id: ring_history_other
+    type: uint8_t
+    restore_value: true
+    initial_value: "0"
+  # Milliseconds since the first ring telegram of the current pattern
+  - id: ring_pattern_offsets
+    type: std::vector<uint32_t>
+  - id: ring_pattern_start_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: ring_pattern_kind
+    type: std::string
+  # Last bus telegrams, newest last
+  - id: telegram_log_lines
+    type: std::vector<std::string>
+
+script:
+  - id: wifi_delayed_start
+    mode: single
+    then:
+      - delay: !lambda |-
+          const uint32_t base = ${wifi_boot_delay_s} * 1000;
+          switch (esp_reset_reason()) {
+            case ESP_RST_SW:        // OTA, restart button, API reboot: supercap is still charged
+              return 0;
+            case ESP_RST_BROWNOUT:  // supply collapsed: give the supercap more time
+              return 2 * base;
+            default:                // power-on, watchdog, panic, external reset
+              return base;
+          }
+      - logger.log: "Charge delay finished, enabling WiFi"
+      - wifi.enable:
+
+  - id: add_activity
+    mode: queued
+    max_runs: 16
+    parameters:
+      message: string
+    then:
+      - lambda: id(add_activity_note).execute(message, std::string(""));
+
+  # Activity entry with an optional note (shown as ", reason: <note>"). "Last activity" is the
+  # newest entry; every change appears in the Home Assistant logbook. The web page reads the
+  # full list from the history pages.
+  - id: add_activity_note
+    mode: queued
+    max_runs: 16
+    parameters:
+      message: string
+      note: string
+    then:
+      - lambda: |-
+          auto now = id(sntp_time).now();
+          auto &history = id(siedle_bus).history;
+          history.add(message, now.is_valid() ? now.timestamp : 0, static_cast<uint32_t>(esp_timer_get_time() / 1000000), note);
+          id(refresh_history_pages).execute();
+
+  # Technical history includes both RX and completed TX, and stays within HA's 255-character limit.
+  - id: log_telegram
+    mode: queued
+    max_runs: 16
+    parameters:
+      command: int
+      destination: int
+      source: int
+      direction: string
+    then:
+      - lambda: |-
+          char line[72];
+          auto now = id(sntp_time).now();
+          std::string stamp = now.is_valid() ? now.strftime("%H:%M:%S") : "+" + std::to_string(millis() / 1000) + "s";
+          snprintf(line, sizeof(line), "%s %s %s %02X>%02X", stamp.c_str(), direction.c_str(),
+                   siedle_inhome_bus::SiedleInhomeBusMessage::command_name(command), source, destination);
+          auto &lines = id(telegram_log_lines);
+          lines.insert(lines.begin(), line);
+          if (lines.size() > 7) lines.resize(7);
+          std::string text;
+          size_t used = 0;
+          for (const auto &entry : lines) {
+            if (text.size() + (text.empty() ? 0 : 3) + entry.size() > 250) break;
+            text += (text.empty() ? "" : " | ") + entry;
+            used++;
+          }
+          lines.resize(used);
+          id(telegram_log).publish_state(text);
+
+  # Every telegram from the bus
+  - id: handle_telegram
+    mode: queued
+    max_runs: 16
+    parameters:
+      command: int
+      destination: int
+      source: int
+    then:
+      - lambda: |-
+          const int door = id(door_address);
+          const int handset = id(handset_address);
+          const int ring_cmd = id(ring_command);
+
+          // Address learning: the first ring or door opener telegram defines both addresses
+          if (id(learn_addresses).state && (command == ring_cmd || command == ${cmd_door_open})) {
+            const bool ring = command == ring_cmd;
+            id(door_address) = ring ? source : destination;
+            id(handset_address) = ring ? destination : source;
+            door_address->update();
+            handset_address->update();
+            global_preferences->sync();
+            id(door_station_address).publish_state(id(door_address));
+            id(handset_address_number).publish_state(id(handset_address));
+            ESP_LOGI("siedle", "Learned addresses: door station 0x%02X, handset 0x%02X",
+                     id(door_address), id(handset_address));
+            id(learn_addresses).turn_off();
+            char learned[96];
+            snprintf(learned, sizeof(learned), "Addresses learned: entrance %u, handset %u", id(door_address), id(handset_address));
+            id(add_activity).execute(std::string(learned));
+            return;
+          }
+
+          if (command == ring_cmd && destination == handset) {
+            id(handle_ring).execute(source == door ? std::string("door") : std::string("other"), source);
+          } else if (command == ring_cmd) {
+            // Ring at another handset on the bus (neighbour)
+            id(handle_neighbour_ring).execute(destination, source);
+          } else if (command == ${cmd_door_open} && destination == door) {
+            // A handset on the bus opened the door (our own telegrams are not received)
+            id(handle_door_opened).execute(source == handset ? std::string("handset") : std::string("other_handset"), std::string(""), source);
+          }
+
+  - id: handle_ring
+    mode: queued
+    max_runs: 4
+    parameters:
+      kind: string
+      source: int
+    then:
+      - lambda: |-
+          // Ring pattern: every telegram, before debouncing
+          {
+            auto &offsets = id(ring_pattern_offsets);
+            const uint32_t t = millis();
+            if (offsets.empty()) {
+              id(ring_pattern_start_ms) = t;
+              id(ring_pattern_kind) = kind;
+            }
+            if (offsets.size() < 32)
+              offsets.push_back(t - id(ring_pattern_start_ms));
+            id(ring_pattern_end).execute();
+          }
+
+          if (kind == "door") {
+            // Pulse, the delayed_off filter holds the sensor on
+            id(bell).publish_state(true);
+            id(bell).publish_state(false);
+          } else {
+            id(other_ring).publish_state(true);
+            id(other_ring).publish_state(false);
+          }
+
+          const uint32_t now_ms = millis();
+          const bool repeat = id(last_ring_ms) != 0 && now_ms - id(last_ring_ms) < ${ring_debounce_ms};
+          id(last_ring_ms) = now_ms;
+          if (repeat) {
+            ESP_LOGD("siedle", "Ring telegram repeated, counted once");
+            return;
+          }
+
+          id(add_activity).execute(kind == "door" ? std::string("Doorbell rang - entrance") : std::string("Doorbell rang - other station"));
+          ESP_LOGI("siedle", "Ring (%s, source 0x%02X)", kind.c_str(), source);
+          id(doorbell_event).trigger(kind);
+
+          auto now = id(sntp_time).now();
+          if (now.is_valid()) {
+            const uint32_t day = now.year * 1000 + now.day_of_year;
+            if (day != id(rings_day)) {
+              id(rings_day) = day;
+              id(rings_today) = 0;
+            }
+            id(last_ring_utc) = now.timestamp;
+            // Ring history: newest first, last 5 rings
+            auto &times = id(ring_history_utc);
+            for (size_t i = times.size() - 1; i > 0; i--) times[i] = times[i - 1];
+            times[0] = now.timestamp;
+            id(ring_history_other) = ((id(ring_history_other) << 1) | (kind == "door" ? 0 : 1)) & 0x1F;
+            id(publish_ring_times).execute();
+          }
+          id(rings_today) += 1;
+          id(rings_total) += 1;
+          id(rings_today_sensor).publish_state(id(rings_today));
+          id(rings_total_sensor).publish_state(id(rings_total));
+
+          char json[96];
+          snprintf(json, sizeof(json), "{\"type\":\"%s\",\"source\":%d,\"today\":%" PRIu32 ",\"total\":%" PRIu32 "}",
+                   kind.c_str(), source, id(rings_today), id(rings_total));
+          id(siedle_bus).publish_mqtt("ring", json);
+
+          if (kind == "door")
+            id(auto_open_check).execute();
+
+  # Decides whether the current auto open mode opens the door for this ring
+  - id: handle_neighbour_ring
+    mode: queued
+    max_runs: 4
+    parameters:
+      destination: int
+      source: int
+    then:
+      - lambda: |-
+          // Same debounce as for your own bell, per destination
+          const uint32_t now_ms = millis();
+          if (id(last_neighbour_ms) != 0 && now_ms - id(last_neighbour_ms) < ${ring_debounce_ms} &&
+              id(last_neighbour_dst) == destination) {
+            id(last_neighbour_ms) = now_ms;
+            return;
+          }
+          id(last_neighbour_ms) = now_ms;
+          id(last_neighbour_dst) = destination;
+          ESP_LOGI("siedle", "Neighbour ring: handset 0x%02X (source 0x%02X)", destination, source);
+          id(neighbour_ring_event).trigger("neighbour");
+          char buf[48];
+          snprintf(buf, sizeof(buf), "0x%02X (%d) from 0x%02X", destination, destination, source);
+          id(last_neighbour_ring).publish_state(buf);
+          char json[64];
+          snprintf(json, sizeof(json), "{\"destination\":%d,\"source\":%d}", destination, source);
+          id(siedle_bus).publish_mqtt("neighbour_ring", json);
+
+  # Silence after the last ring telegram: publish the pattern
+  - id: ring_pattern_end
+    mode: restart
+    then:
+      - delay: !lambda return ${ring_pattern_gap_ms};
+      - lambda: |-
+          auto &offsets = id(ring_pattern_offsets);
+          if (offsets.empty())
+            return;
+          std::string text = id(ring_pattern_kind) + ": " + std::to_string(offsets.size()) + " x, at";
+          std::string json = "{\"type\":\"" + id(ring_pattern_kind) + "\",\"count\":" +
+                             std::to_string(offsets.size()) + ",\"offsets_ms\":[";
+          for (size_t i = 0; i < offsets.size(); i++) {
+            text += (i ? ", " : " ") + std::to_string(offsets[i]) + " ms";
+            json += (i ? "," : "") + std::to_string(offsets[i]);
+          }
+          json += "]}";
+          ESP_LOGI("siedle", "Ring pattern %s", text.c_str());
+          if (text.size() > 250)
+            text.resize(250);
+          id(ring_pattern).publish_state(text);
+          id(siedle_bus).publish_mqtt("ring_pattern", json);
+          offsets.clear();
+
+  - id: auto_open_check
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: return std::string(id(siedle_bus).get_auto_status()) == "armed";
+          then:
+            - script.execute: auto_open
+
+  - id: auto_open
+    mode: single
+    then:
+      - delay: ${auto_open_delay}
+      - lambda: |-
+          // Recheck every condition after the delay as well as at actual bus dispatch.
+          if (std::string(id(siedle_bus).get_auto_status()) != "armed") {
+            ESP_LOGI("siedle", "Auto open cancelled");
+            return;
+          }
+          ESP_LOGI("siedle", "Auto open");
+          id(open_door).execute(std::string("auto"));
+
+  # Switches Once / Party back to Off after their time
+  - id: auto_open_expiry
+    mode: restart
+    then:
+      - delay: !lambda |-
+          auto idx = id(auto_open_mode).active_index();
+          if (idx.has_value() && *idx == 2)
+            return siedle_inhome_bus::AutomationPolicy::duration_ms(id(party_duration).state, 3600000, 4, 24);
+          return siedle_inhome_bus::AutomationPolicy::duration_ms(id(once_timeout).state, 60000, 30, 240);
+      - logger.log: "Auto open time is over, back to Off"
+      - select.set_index:
+          id: auto_open_mode
+          index: 0
+
+  # Single entry point for opening the door: lock-out switch and rate limit apply to everything
+  - id: open_door
+    mode: queued
+    max_runs: 2
+    parameters:
+      reason: string
+    then:
+      - lambda: |-
+          // Optional reason from the Home Assistant action open_door_with_reason
+          const std::string note = siedle_inhome_bus::ActivityHistory::clean_note(id(open_note_request));
+          id(open_note_request).clear();
+          if (!note.empty())
+            ESP_LOGI("siedle", "Door open requested (%s), reason: %s", reason.c_str(), note.c_str());
+          if (!id(door_opener_enabled).state) {
+            id(last_opener_result).publish_state("Blocked - Door opener enabled is OFF");
+            id(opener_result_code_sensor).publish_state("disabled");
+            id(add_activity_note).execute(std::string("Unlock blocked - opener disabled"), note);
+            ESP_LOGW("siedle", "Door opener is disabled, not sending (%s)", reason.c_str());
+            return;
+          }
+          // No software unlock without home WiFi unless fallback access is explicitly enabled.
+          // The bus queue repeats this check for automatic and raw API/MQTT requests at dispatch.
+          if (!wifi::global_wifi_component->is_connected() && !id(hotspot_door_access).state) {
+            id(last_opener_result).publish_state("Blocked - opening via fallback hotspot is disabled");
+            id(opener_result_code_sensor).publish_state("hotspot_blocked");
+            id(add_activity_note).execute(std::string("Unlock blocked - hotspot access disabled"), note);
+            ESP_LOGW("siedle", "Door opener via hotspot is disabled, not sending");
+            return;
+          }
+          const uint32_t now_ms = millis();
+          if (id(last_open_ms) != 0 && now_ms - id(last_open_ms) < ${door_open_min_interval_ms}) {
+            id(last_opener_result).publish_state("Wait 3 seconds between unlocks");
+            id(opener_result_code_sensor).publish_state("rate_limited");
+            ESP_LOGW("siedle", "Door opener pressed again too quickly, ignored (%s%s%s)", reason.c_str(),
+                     note.empty() ? "" : ", reason: ", note.c_str());
+            return;
+          }
+          const bool queued = reason == "auto" ?
+            id(siedle_bus).send_automatic_message(${cmd_door_open}, id(door_address), id(handset_address)) :
+            id(siedle_bus).send_message(${cmd_door_open}, id(door_address), id(handset_address));
+          if (queued) {
+            id(last_open_ms) = now_ms;
+            id(pending_open_reason) = reason;
+            id(pending_open_note) = note;
+            id(last_opener_result).publish_state("Queued - waiting for bus");
+            id(opener_result_code_sensor).publish_state("queued");
+          }
+
+  - id: handle_door_opened
+    mode: queued
+    max_runs: 4
+    parameters:
+      reason: string
+      note: string
+      source: int
+    then:
+      - lambda: |-
+          // Compatibility event/counters: an unlock telegram, not physical door feedback.
+          if (reason == "handset" || reason == "other_handset") {
+            auto now = id(sntp_time).now();
+            id(siedle_bus).history.add_handset_unlock(reason == "handset", source, id(door_address),
+                now.is_valid() ? now.timestamp : 0, static_cast<uint32_t>(esp_timer_get_time() / 1000000));
+            id(refresh_history_pages).execute();
+          } else
+            id(add_activity_note).execute(reason == "auto" ? std::string("Unlock sent - automatic") : std::string("Unlock sent - ESP32"), note);
+          if (note.empty())
+            ESP_LOGI("siedle", "Unlock telegram (%s); physical door state unknown", reason.c_str());
+          else
+            ESP_LOGI("siedle", "Unlock telegram (%s), reason: %s; physical door state unknown", reason.c_str(), note.c_str());
+          id(door_opened).trigger(reason);
+          id(door_opens_total) += 1;
+          id(door_opens_total_sensor).publish_state(id(door_opens_total));
+          if (id(sntp_time).now().is_valid()) {
+            id(last_door_open_utc) = id(sntp_time).now().timestamp;
+            id(publish_ring_times).execute();
+          }
+          std::string json = "{\"by\":\"" + reason + "\"";
+          if (!note.empty()) {
+            json += ",\"reason\":\"";
+            for (char c : note) { if (c == '"' || c == '\\') json += '\\'; json += c; }
+            json += "\"";
+          }
+          id(siedle_bus).publish_mqtt("door_opened", json + "}");
+
+  # Publishes Last ring, Last door open and Ring history from the stored timestamps
+  - id: publish_ring_times
+    mode: queued
+    max_runs: 4
+    then:
+      - lambda: |-
+          auto iso = [](uint32_t utc) {
+            time_t t = utc; struct tm tm_utc{}; gmtime_r(&t, &tm_utc);
+            char buf[32]; strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_utc); return std::string(buf);
+          };
+          if (id(last_ring_utc) && (!id(last_ring).has_state() || id(last_ring).state != iso(id(last_ring_utc))))
+            id(last_ring).publish_state(iso(id(last_ring_utc)));
+          if (id(last_door_open_utc) && (!id(last_door_open).has_state() || id(last_door_open).state != iso(id(last_door_open_utc))))
+            id(last_door_open).publish_state(iso(id(last_door_open_utc)));
+          std::string h;
+          const auto &times = id(ring_history_utc);
+          for (size_t i = 0; i < times.size() && times[i]; i++) {
+            time_t t = times[i]; struct tm local{}; localtime_r(&t, &local);
+            char buf[24]; strftime(buf, sizeof(buf), "%d.%m. %H:%M ", &local);
+            if (!h.empty()) h += ", ";
+            h += std::string(buf) + ((id(ring_history_other) >> i) & 1 ? "other" : "door");
+          }
+          if (!h.empty() && (!id(ring_history).has_state() || id(ring_history).state != h))
+            id(ring_history).publish_state(h);
+
+  - id: reset_rings_today
+    then:
+      - lambda: |-
+          auto now = id(sntp_time).now();
+          if (!now.is_valid())
+            return;
+          const uint32_t day = now.year * 1000 + now.day_of_year;
+          if (day != id(rings_day)) {
+            id(rings_day) = day;
+            id(rings_today) = 0;
+            id(rings_today_sensor).publish_state(0);
+          }
+
+  - id: learn_timeout
+    mode: restart
+    then:
+      - delay: 2min
+      - if:
+          condition:
+            switch.is_on: learn_addresses
+          then:
+            - logger.log:
+                level: WARN
+                format: "Address learning: no ring or door opener telegram within 2 min"
+            - switch.turn_off: learn_addresses
+
+  - id: refresh_auto_metrics
+    mode: single
+    then:
+      - lambda: |-
+          auto update = [](esphome::sensor::Sensor *sensor, uint32_t value) {
+            if (!sensor->has_state() || sensor->state != value) sensor->publish_state(value);
+          };
+          update(id(auto_remaining), id(auto_runtime).remaining(millis()));
+
+  - id: refresh_auto_state
+    mode: single
+    then:
+      - lambda: |-
+          const std::string status = id(siedle_bus).get_auto_status();
+          const bool status_changed = !id(auto_status_sensor).has_state() || id(auto_status_sensor).state != status;
+          if (status_changed) id(auto_status_sensor).publish_state(status);
+          const bool armed = status == "armed";
+          if (!id(auto_armed).has_state() || id(auto_armed).state != armed) id(auto_armed).publish_state(armed);
+          const uint32_t remaining = id(auto_runtime).remaining(millis());
+          if (status_changed || !id(auto_remaining).has_state() ||
+              id(auto_metrics_revision) != id(auto_runtime).revision() ||
+              (!remaining && id(auto_remaining).state != 0)) {
+            id(auto_metrics_revision) = id(auto_runtime).revision();
+            id(refresh_auto_metrics).execute();
+          }
+          auto now = id(sntp_time).now();
+          auto expiry = [&](esphome::text_sensor::TextSensor *sensor, uint32_t timestamp) {
+            std::string text;
+            if (timestamp) {
+              time_t target = timestamp; struct tm utc{}; gmtime_r(&target,&utc);
+              char buf[32]; strftime(buf,sizeof(buf),"%Y-%m-%dT%H:%M:%SZ",&utc); text=buf;
+            }
+            if (!sensor->has_state() || sensor->state != text) sensor->publish_state(text);
+          };
+          expiry(id(auto_expires), id(auto_runtime).expires_at_utc(millis(), now.is_valid() ? now.timestamp : 0));
+          if (!armed) id(siedle_bus).cancel_automatic();
+
+  - id: refresh_history_pages
+    mode: single
+    then:
+      - lambda: |-
+          if (id(siedle_bus).history.size()) {
+            const auto newest = id(siedle_bus).history.at(0);
+            if (!id(last_activity).has_state() || id(last_activity).state != newest) id(last_activity).publish_state(newest);
+          }
+          #ifdef USE_WEBSERVER
+          esphome::siedle_inhome_bus::dashboard_assets::refresh_dashboard_history();
+          #endif
+
+siedle_inhome_bus:
+  - id: siedle_bus
+    carrier_pin: GPIO16
+    rx_pin:
+      number: GPIO17
+      inverted: true
+    load_pin: GPIO13
+    tx_pin:
+      number: GPIO14
+      inverted: true
+    # Log every telegram (with name of known commands)
+    dump: true
+    ui_fallback_password: !secret fallback_ap_password
+    on_message:
+      - lambda: |-
+          char buf[96];
+          snprintf(buf, sizeof(buf), "%s 0x%02X -> 0x%02X (cmd 0x%02X, raw %08" PRIX32 ")",
+                   siedle_inhome_bus::SiedleInhomeBusMessage::command_name(command), source, destination,
+                   command, raw);
+          id(last_telegram).publish_state(buf);
+
+          id(log_telegram).execute(command, destination, source, std::string("RX"));
+          if (command == ${cmd_light} && source == id(handset_address))
+            id(add_activity).execute(std::string("Light requested - your handset"));
+
+          id(handle_telegram).execute(command, destination, source);
+    on_sent:
+      - lambda: |-
+          id(log_telegram).execute(command, destination, source, std::string("TX"));
+          if (command == ${cmd_light}) id(add_activity).execute(std::string("Light command sent - ESP32"));
+          if (command == ${cmd_door_open}) {
+            std::string reason = id(pending_open_reason).empty() ? std::string("remote") : id(pending_open_reason);
+            std::string note = id(pending_open_note);
+            id(pending_open_reason).clear();
+            id(pending_open_note).clear();
+            auto idx = id(auto_open_mode).active_index();
+            if (reason == "auto" && idx.has_value() && *idx == 1)
+              id(auto_open_mode).make_call().set_index(0).perform();
+            id(last_opener_result).publish_state("Sent");
+            id(opener_result_code_sensor).publish_state("sent");
+            id(handle_door_opened).execute(reason, note, source);
+          }
+    on_send_failed:
+      - lambda: |-
+          if (command == ${cmd_door_open}) {
+            id(last_opener_result).publish_state(reason);
+            id(opener_result_code_sensor).publish_state(siedle_inhome_bus::opener_result_code(reason));
+            id(add_activity_note).execute(std::string("Unlock: ") + reason, id(pending_open_note));
+            if (reason.find("Cancelled:") == 0 || reason.find("Failed:") == 0 || reason.find("Sending disabled") == 0 || reason.find("Blocked") == 0) {
+              id(pending_open_reason).clear();
+              id(pending_open_note).clear();
+            }
+          }
+
+binary_sensor:
+  # Same as "Auto open status" = armed. Hidden in Home Assistant by default.
+  - platform: template
+    id: auto_armed
+    name: Auto open armed
+    disabled_by_default: true
+  # Used by the web page. In Home Assistant: hidden by default (HA sees the connection anyway).
+  - platform: template
+    id: clock_valid_sensor
+    name: Clock valid
+    entity_category: diagnostic
+    disabled_by_default: true
+    lambda: return id(sntp_time).now().is_valid();
+  - platform: template
+    name: WiFi connected
+    entity_category: diagnostic
+    disabled_by_default: true
+    lambda: return wifi::global_wifi_component->is_connected();
+  - platform: template
+    name: API connected
+    entity_category: diagnostic
+    disabled_by_default: true
+    lambda: |-
+      #ifdef USE_API
+      return api::global_api_server && api::global_api_server->is_connected_with_state_subscription();
+      #else
+      return false;
+      #endif
+  - platform: status
+    name: Status
+
+  # Ring from the door station at your handset
+  - platform: template
+    id: bell
+    name: Doorbell
+    icon: "mdi:bell-ring"
+    device_class: sound
+    filters:
+      - delayed_off: ${bell_key_delay}
+  # Ring at your handset from any other source (second door station, internal call; not verified)
+  - platform: template
+    id: other_ring
+    name: Other ring
+    icon: "mdi:bell-badge"
+    device_class: sound
+    disabled_by_default: true
+    filters:
+      - delayed_off: ${bell_key_delay}
+
+event:
+  - platform: template
+    id: doorbell_event
+    name: Doorbell ring
+    device_class: doorbell
+    event_types:
+      - door
+      - other
+  # Ring at another handset on the bus. Disabled by default (privacy of the neighbours).
+  - platform: template
+    id: neighbour_ring_event
+    name: Neighbour ring
+    icon: "mdi:home-group"
+    disabled_by_default: true
+    event_types:
+      - neighbour
+  - platform: template
+    id: door_opened
+    name: Door opened
+    icon: "mdi:door-open"
+    event_types:
+      # Door opener entity, Home Assistant action or MQTT
+      - remote
+      - auto
+      # Door opener key of your handset, or of another handset on the bus
+      - handset
+      - other_handset
+
+switch:
+  - platform: template
+    id: auto_second_window
+    name: Auto open second window
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  - platform: template
+    id: auto_monday
+    name: Auto open Monday
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: template
+    id: auto_tuesday
+    name: Auto open Tuesday
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: template
+    id: auto_wednesday
+    name: Auto open Wednesday
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: template
+    id: auto_thursday
+    name: Auto open Thursday
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: template
+    id: auto_friday
+    name: Auto open Friday
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: template
+    id: auto_saturday
+    name: Auto open Saturday
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: template
+    id: auto_sunday
+    name: Auto open Sunday
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+  # Lock-out for door opening from Home Assistant/MQTT and for auto open. Survives reboots.
+  - platform: template
+    id: door_opener_enabled
+    name: Door opener enabled
+    icon: "mdi:lock-open-check"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - lambda: |-
+          id(siedle_bus).set_opener_enabled(true);
+          id(last_opener_result).publish_state("Ready");
+    on_turn_off:
+      - script.stop: auto_open
+      - lambda: |-
+          id(siedle_bus).set_opener_enabled(false);
+          id(last_opener_result).publish_state("Disabled - enable Door opener enabled");
+  # Allows the Door opener button of the web page while the fallback hotspot is the only connection
+  - platform: template
+    id: hotspot_door_access
+    name: Door opener via hotspot
+    icon: "mdi:access-point"
+    entity_category: config
+    disabled_by_default: true
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  # On: the next ring or door opener telegram sets both addresses. Turns itself off after 2 min.
+  - platform: template
+    id: learn_addresses
+    name: Learn addresses
+    icon: "mdi:school"
+    entity_category: config
+    disabled_by_default: true
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - logger.log: "Address learning: ring at your door or press the door opener on your handset"
+      - script.execute: learn_timeout
+    on_turn_off:
+      - script.stop: learn_timeout
+
+select:
+  - platform: template
+    id: auto_open_mode
+    name: Auto open
+    icon: "mdi:door-closed-lock"
+    optimistic: true
+    restore_value: true
+    options:
+      # index 0..3, used in the lambdas above
+      - "Off"
+      - Once
+      - Party
+      - Schedule
+    initial_option: "Off"
+    on_value:
+      - lambda: |-
+          ESP_LOGI("siedle", "Auto open mode: %s", x.c_str());
+          uint32_t duration = 0;
+          if (i == 1) duration = siedle_inhome_bus::AutomationPolicy::duration_ms(id(once_timeout).state, 60000, 30, 240);
+          if (i == 2) duration = siedle_inhome_bus::AutomationPolicy::duration_ms(id(party_duration).state, 3600000, 4, 24);
+          id(auto_runtime).set_mode(i, duration, millis());
+          id(siedle_bus).cancel_automatic();
+          if (i == 1 || i == 2) id(auto_open_expiry).execute();
+          else id(auto_open_expiry).stop();
+          id(refresh_auto_state).execute();
+
+number:
+  - platform: template
+    id: door_station_address
+    name: Door station address
+    icon: "mdi:doorbell"
+    entity_category: config
+    disabled_by_default: true
+    mode: box
+    min_value: 0
+    max_value: 31
+    step: 1
+    optimistic: true
+    set_action:
+      - lambda: |-
+          id(door_address) = (uint8_t) x;
+          door_address->update();
+          global_preferences->sync();
+  - platform: template
+    id: handset_address_number
+    name: Handset address
+    icon: "mdi:phone-classic"
+    entity_category: config
+    disabled_by_default: true
+    mode: box
+    min_value: 0
+    max_value: 31
+    step: 1
+    optimistic: true
+    set_action:
+      - lambda: |-
+          id(handset_address) = (uint8_t) x;
+          handset_address->update();
+          global_preferences->sync();
+  # Command number (decimal, 0 to 63) of the doorbell telegram. If Doorbell stays off when someone rings,
+  # ring once, read "cmd 0x.." in Last bus telegram and enter it here in decimal (0x09 = 9, 0x31 = 49).
+  - platform: template
+    id: ring_command_number
+    name: Ring command
+    icon: "mdi:bell-cog"
+    entity_category: config
+    disabled_by_default: true
+    mode: box
+    min_value: 0
+    max_value: 63
+    step: 1
+    optimistic: true
+    set_action:
+      - lambda: |-
+          id(ring_command) = (uint8_t) x;
+          ring_command->update();
+          global_preferences->sync();
+  - platform: template
+    id: party_duration
+    name: Party mode duration
+    icon: "mdi:party-popper"
+    entity_category: config
+    unit_of_measurement: h
+    min_value: 1
+    max_value: 24
+    step: 1
+    initial_value: 4
+    optimistic: true
+    restore_value: true
+    on_value:
+      - lambda: |-
+          auto mode = id(auto_open_mode).active_index();
+          if (mode.has_value() && *mode == 2) {
+            id(auto_runtime).reset_deadline(siedle_inhome_bus::AutomationPolicy::duration_ms(x, 3600000, 4, 24), millis());
+            id(auto_open_expiry).execute(); id(refresh_auto_state).execute();
+          }
+
+  - platform: template
+    id: once_timeout
+    name: Once mode timeout
+    icon: "mdi:timer-sand"
+    entity_category: config
+    unit_of_measurement: min
+    min_value: 5
+    max_value: 240
+    step: 5
+    initial_value: 30
+    optimistic: true
+    restore_value: true
+
+    on_value:
+      - lambda: |-
+          auto mode = id(auto_open_mode).active_index();
+          if (mode.has_value() && *mode == 1) {
+            id(auto_runtime).reset_deadline(siedle_inhome_bus::AutomationPolicy::duration_ms(x, 60000, 30, 240), millis());
+            id(auto_open_expiry).execute(); id(refresh_auto_state).execute();
+          }
+
+datetime:
+  - platform: template
+    id: auto_open_from_2
+    type: time
+    name: Auto open from 2
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_value: "16:00"
+  - platform: template
+    id: auto_open_until_2
+    type: time
+    name: Auto open until 2
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_value: "18:00"
+  - platform: template
+    id: auto_open_from
+    type: time
+    name: Auto open from
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_value: "08:00"
+  - platform: template
+    id: auto_open_until
+    type: time
+    name: Auto open until
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_value: "18:00"
+
+button:
+  - platform: template
+    id: reset_brownout_counter
+    name: Reset brownout counter
+    icon: "mdi:counter"
+    entity_category: diagnostic
+    disabled_by_default: true
+    on_press:
+      - lambda: |-
+          id(brownout_resets) = 0;
+          global_preferences->sync();
+          id(brownout_resets_sensor).publish_state(0);
+          id(add_activity).execute(std::string("Brownout counter cleared"));
+  - platform: template
+    id: door_opener_button
+    name: Door opener
+    icon: "mdi:door-open"
+    on_press:
+      - script.execute:
+          id: open_door
+          reason: remote
+  # Rings your own handset as if the door bell was pressed (for testing)
+  - platform: template
+    name: Test ring ${client_1_name}
+    icon: "mdi:bell-cog"
+    entity_category: config
+    disabled_by_default: true
+    on_press:
+      - lambda: id(siedle_bus).send_message(id(ring_command), id(handset_address), id(door_address));
+  - platform: restart
+    name: Restart
+    entity_category: config
+
+text_sensor:
+  - platform: template
+    id: auto_status_sensor
+    name: Auto open status
+    update_interval: never
+  - platform: template
+    id: auto_expires
+    name: Auto open expires
+    device_class: timestamp
+    update_interval: never
+  - platform: template
+    id: opener_result_code_sensor
+    name: Opener result code
+    entity_category: diagnostic
+    disabled_by_default: true
+    update_interval: never
+  - platform: template
+    id: firmware_version_sensor
+    name: Firmware version
+    # Home Assistant shows the project version in the device info already
+    entity_category: diagnostic
+    disabled_by_default: true
+    lambda: return {"1.0.0"};
+    update_interval: never
+  - platform: template
+    id: fallback_ssid_sensor
+    name: Fallback WiFi SSID
+    entity_category: diagnostic
+    disabled_by_default: true
+    lambda: return {"${friendly_name} Fallback"};
+    update_interval: never
+  # Internal: excluded from HA/API discovery and the live event stream. Read only on reveal.
+  - platform: template
+    id: fallback_password_sensor
+    name: Fallback WiFi password
+    internal: true
+    lambda: return id(siedle_bus).get_ui_fallback_password();
+    update_interval: never
+  - platform: template
+    id: last_opener_result
+    name: Last opener result
+    icon: "mdi:information-outline"
+    update_interval: never
+  # Newest activity entry, e.g. "18.11. 14:30:00 - Unlock sent - ESP32, reason: Parcel".
+  # Each change shows up in the Home Assistant logbook. Full list: web page (96 entries).
+  - platform: template
+    id: last_activity
+    name: Last activity
+    icon: "mdi:history"
+    update_interval: never
+  - platform: template
+    id: last_telegram
+    name: Last bus telegram
+    icon: "mdi:message-text"
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: template
+    id: telegram_log
+    name: Bus telegram log
+    icon: "mdi:format-list-bulleted"
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: template
+    id: last_neighbour_ring
+    name: Last neighbour ring
+    icon: "mdi:home-group"
+    disabled_by_default: true
+  - platform: template
+    id: ring_pattern
+    name: Ring pattern
+    icon: "mdi:bell-ring-outline"
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: template
+    id: last_ring
+    name: Last ring
+    device_class: timestamp
+  - platform: template
+    id: last_door_open
+    name: Last door open
+    device_class: timestamp
+  - platform: template
+    id: ring_history
+    name: Ring history
+    icon: "mdi:history"
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: debug
+    reset_reason:
+      name: Reset reason
+      disabled_by_default: true
+  - platform: version
+    name: ESPHome version
+    hide_timestamp: true
+    disabled_by_default: true
+  - platform: wifi_info
+    ip_address:
+      name: IP address
+      disabled_by_default: true
+
+sensor:
+  - platform: template
+    name: Bus timer start errors
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    lambda: return id(siedle_bus).get_timer_start_error_count();
+    update_interval: ${diag_interval}
+  - platform: template
+    id: boot_count_sensor
+    name: Boot count
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    lambda: return id(siedle_bus).get_boot_count();
+    update_interval: ${diag_interval}
+  - platform: template
+    name: WiFi disconnects
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    lambda: return id(network_health).wifi_disconnects();
+    update_interval: ${diag_interval}
+  - platform: template
+    name: API disconnects
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    lambda: return id(network_health).api_disconnects();
+    update_interval: ${diag_interval}
+  - platform: template
+    id: auto_remaining
+    name: Auto open remaining
+    # "Auto open expires" carries the same information as a timestamp
+    internal: true
+    unit_of_measurement: s
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: Free heap
+    disabled_by_default: true
+    unit_of_measurement: B
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: ${diag_interval}
+    lambda: return esp_get_free_heap_size();
+  - platform: template
+    name: Minimum free heap
+    disabled_by_default: true
+    unit_of_measurement: B
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: ${diag_interval}
+    lambda: return esp_get_minimum_free_heap_size();
+  - platform: template
+    name: Clock sync age
+    disabled_by_default: true
+    unit_of_measurement: s
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: ${diag_interval}
+    lambda: |-
+      return id(last_clock_sync_ms) ? (millis() - id(last_clock_sync_ms)) / 1000 : NAN;
+  - platform: template
+    id: rings_today_sensor
+    name: Rings today
+    icon: "mdi:counter"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: rings_total_sensor
+    name: Rings total
+    icon: "mdi:counter"
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: door_opens_total_sensor
+    name: Door opens total
+    icon: "mdi:counter"
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: wifi_signal
+    name: WiFi signal
+    update_interval: ${diag_interval}
+  - platform: uptime
+    name: Uptime
+    update_interval: ${diag_interval}
+  - platform: template
+    id: brownout_resets_sensor
+    name: Brownout resets
+    icon: "mdi:flash-alert"
+    entity_category: diagnostic
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: ${diag_interval}
+    lambda: return id(brownout_resets);
+  - platform: template
+    id: bus_received_sensor
+    name: Bus telegrams received
+    icon: "mdi:message-arrow-left"
+    entity_category: diagnostic
+    disabled_by_default: true
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: ${diag_interval}
+    lambda: return id(siedle_bus).get_received_count();
+  - platform: template
+    id: bus_sent_sensor
+    name: Bus telegrams sent
+    icon: "mdi:message-arrow-right"
+    entity_category: diagnostic
+    disabled_by_default: true
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: ${diag_interval}
+    lambda: return id(siedle_bus).get_sent_count();
+  - platform: template
+    id: bus_receive_errors_sensor
+    name: Bus receive errors
+    icon: "mdi:message-alert"
+    entity_category: diagnostic
+    disabled_by_default: true
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: ${diag_interval}
+    # Telegrams cut off before the last bit (carrier lost) plus telegrams dropped because the
+    # receive queue was full. Short noise pulses are counted separately below.
+    lambda: |-
+      return id(siedle_bus).get_receive_error_count() + id(siedle_bus).get_rx_overflow_count();
+  - platform: template
+    id: bus_noise_pulses_sensor
+    name: Bus noise pulses
+    icon: "mdi:sine-wave"
+    entity_category: diagnostic
+    disabled_by_default: true
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: ${diag_interval}
+    lambda: return id(siedle_bus).get_noise_pulse_count();
+  - platform: template
+    name: Bus telegrams unusual frame
+    icon: "mdi:message-question"
+    entity_category: diagnostic
+    disabled_by_default: true
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: ${diag_interval}
+    lambda: return id(siedle_bus).get_unexpected_count();
+  - platform: template
+    id: bus_send_errors_sensor
+    name: Bus send errors
+    icon: "mdi:message-alert-outline"
+    entity_category: diagnostic
+    disabled_by_default: true
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: ${diag_interval}
+    lambda: return id(siedle_bus).get_send_error_count();
+
+# Event counters should be useful immediately; only changed values go over WiFi.
+interval:
+  - interval: ${diag_interval}
+    then:
+      - script.execute: refresh_auto_metrics
+
+  - interval: 1s
+    then:
+      - lambda: |-
+          bool state_client = false;
+          #ifdef USE_API
+          state_client = api::global_api_server && api::global_api_server->is_connected_with_state_subscription();
+          #endif
+          id(network_health).poll(wifi::global_wifi_component->is_connected(),
+            state_client, [](const char *event) {
+              ESP_LOGW("siedle.network", "%s", event);
+              id(add_activity).execute(std::string(event));
+            });
+          auto update = [](esphome::sensor::Sensor *sensor, uint32_t value) {
+            if (!sensor->has_state() || sensor->state != value) sensor->publish_state(value);
+          };
+          update(id(bus_received_sensor), id(siedle_bus).get_received_count());
+          update(id(bus_sent_sensor), id(siedle_bus).get_sent_count());
+          update(id(bus_send_errors_sensor), id(siedle_bus).get_send_error_count());
+          update(id(bus_receive_errors_sensor), id(siedle_bus).get_receive_error_count() + id(siedle_bus).get_rx_overflow_count());
+
+  - interval: 10s
+    then:
+      - script.execute: refresh_auto_state
+      - lambda: |-
+          auto now = id(sntp_time).now();
+          const auto before = id(siedle_bus).history.revision();
+          if (now.is_valid()) {
+            id(siedle_bus).history.backfill(now.timestamp,static_cast<uint32_t>(esp_timer_get_time()/1000000));
+            id(siedle_bus).history.prune(now.timestamp);
+          }
+          if (before != id(siedle_bus).history.revision()) id(refresh_history_pages).execute();
+          id(siedle_bus).save_history();

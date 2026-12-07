@@ -1,0 +1,121 @@
+blueprint:
+  name: Siedle – Klingelbenachrichtigung mit Türöffner
+  description: >-
+    Benachrichtigt beim Klingeln an der Eingangstür. Empfänger lassen sich unter
+    Benachrichtigungsaktionen wählen. Die Standardaktion nutzt notify.notify;
+    ersetzen durch das Handy oder eine Benachrichtigungsgruppe. Die Vorlagen
+    für Titel, Nachricht und Aktionen beibehalten. Keine Änderung am physischen Bus.
+  domain: automation
+  input:
+    doorbell_event:
+      name: Klingelereignis
+      selector:
+        entity:
+          filter:
+            - domain: event
+    opener:
+      name: Türöffner-Taste
+      selector:
+        entity:
+          filter:
+            - domain: button
+    light:
+      name: Treppenhauslicht-Taste
+      selector:
+        entity:
+          filter:
+            - domain: button
+    quiet_enabled:
+      name: Ruhezeiten aktivieren
+      default: false
+      selector:
+        boolean:
+    quiet_from:
+      name: Ruhezeit von
+      default: "22:00:00"
+      selector:
+        time:
+    quiet_until:
+      name: Ruhezeit bis
+      default: "07:00:00"
+      selector:
+        time:
+    notification_actions:
+      name: Benachrichtigungsaktionen / Empfänger
+      description: >-
+        Handy oder Gruppe auswählen; mehrere Aktionen für mehrere Empfänger möglich.
+        Die Vorlagen enthalten die zwei Aktionsknöpfe und verlangen das Entsperren
+        des Handys. Empfänger werden ausschließlich in Home Assistant konfiguriert.
+      default:
+        - action: notify.notify
+          data:
+            title: "{{ notification_title }}"
+            message: "{{ notification_message }}"
+            data:
+              tag: "{{ notification_tag }}"
+              actions:
+                - action: "{{ action_open }}"
+                  title: Tür öffnen
+                  authenticationRequired: true
+                - action: "{{ action_light }}"
+                  title: Treppenhauslicht
+                  authenticationRequired: true
+      selector:
+        action:
+variables:
+  quiet_enabled: !input quiet_enabled
+  quiet_from: !input quiet_from
+  quiet_until: !input quiet_until
+triggers:
+  - trigger: state
+    entity_id: !input doorbell_event
+    not_from:
+      - unknown
+      - unavailable
+conditions:
+  - condition: template
+    value_template: "{{ trigger.to_state is not none and trigger.to_state.attributes.get('event_type') == 'door' }}"
+  - condition: template
+    value_template: >-
+      {% set t = now().strftime('%H:%M:%S') %}
+      {% set quiet = (quiet_from <= t < quiet_until) if quiet_from < quiet_until else
+          (t >= quiet_from or t < quiet_until) if quiet_from != quiet_until else false %}
+      {{ not quiet_enabled or not quiet }}
+actions:
+  - variables:
+      action_open: "{{ 'SIEDLE_OPEN_' ~ context.id }}"
+      action_light: "{{ 'SIEDLE_LIGHT_' ~ context.id }}"
+      notification_title: Hauseingang
+      notification_message: Es hat an der Eingangstür geklingelt.
+      notification_tag: "{{ 'siedle_' ~ context.id }}"
+  - sequence: !input notification_actions
+  - action: logbook.log
+    data:
+      name: Hauseingang
+      message: Klingeln erkannt; Benachrichtigung ausgelöst.
+      entity_id: !input doorbell_event
+  - wait_for_trigger:
+      - trigger: event
+        event_type: mobile_app_notification_action
+        event_data:
+          action: "{{ action_open }}"
+      - trigger: event
+        event_type: mobile_app_notification_action
+        event_data:
+          action: "{{ action_light }}"
+    timeout: "00:02:00"
+    continue_on_timeout: false
+  - choose:
+      - conditions: "{{ wait.trigger.event.data.action == action_open }}"
+        sequence:
+          - action: button.press
+            target:
+              entity_id: !input opener
+      - conditions: "{{ wait.trigger.event.data.action == action_light }}"
+        sequence:
+          - action: button.press
+            target:
+              entity_id: !input light
+mode: parallel
+max: 5
+max_exceeded: silent

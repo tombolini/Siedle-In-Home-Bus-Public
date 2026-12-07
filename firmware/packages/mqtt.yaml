@@ -1,0 +1,71 @@
+# Connection to an MQTT broker (e.g. Mosquitto). Included by siedle-carrier.yaml.
+# Alone or together with packages/homeassistant.yaml. Topics: docs/firmware.md
+substitutions:
+  mqtt_prefix: siedle-bus
+  mqtt_discovery: "true"
+  mqtt_port: "1883"
+
+mqtt:
+  broker: !secret mqtt_broker
+  port: ${mqtt_port}
+  username: !secret mqtt_username
+  password: !secret mqtt_password
+  client_id: ${name}
+  topic_prefix: ${mqtt_prefix}
+  # Availability: <prefix>/status is "online", the broker sets "offline" when the device is gone
+  # Home Assistant MQTT discovery: all entities appear automatically in the MQTT integration
+  discovery: ${mqtt_discovery}
+  discovery_prefix: homeassistant
+  discovery_retain: true
+  discovery_unique_id_generator: mac
+  # Fewer keepalive packets than the default 15 s, the radio sleeps longer
+  keepalive: 60s
+  # No reboot when the broker is gone: the bus functions keep running
+  reboot_timeout: 0s
+  # Only warnings and errors, every telegram on <prefix>/log would cost power for nothing
+  log_topic:
+    topic: ${mqtt_prefix}/log
+    level: WARN
+  on_message:
+    # Any payload. Same checks as the Door opener button (lock-out, rate limit).
+    - topic: ${mqtt_prefix}/cmd/door_open
+      then:
+        - script.execute:
+            id: open_door
+            reason: remote
+    - topic: ${mqtt_prefix}/cmd/light
+      then:
+        - lambda: id(siedle_bus).send_message(${cmd_light}, ${light_addr}, id(handset_address));
+    # Payload Off, Once, Party or Schedule
+    - topic: ${mqtt_prefix}/cmd/auto_open
+      then:
+        - lambda: |-
+            if (!id(auto_open_mode).has_option(x)) {
+              ESP_LOGW("siedle", "MQTT auto_open: unknown mode '%s'", x.c_str());
+              return;
+            }
+            id(auto_open_mode).make_call().set_option(x).perform();
+  on_json_message:
+    # {"command": 12, "destination": 2, "source": 8}, decimal or as string "0x0C"
+    - topic: ${mqtt_prefix}/cmd/send
+      then:
+        - lambda: |-
+            auto field = [&](const char *key) -> int {
+              if (x[key].is<int>())
+                return x[key].as<int>();
+              if (x[key].is<const char *>())
+                return siedle_inhome_bus::SiedleInhomeBusMessage::parse_field(x[key].as<const char *>(), 63);
+              return -1;
+            };
+            const int command = field("command");
+            const int destination = field("destination");
+            const int source = field("source");
+            if (!siedle_inhome_bus::SiedleInhomeBusMessage::fields_valid(command, destination, source)) {
+              ESP_LOGW("siedle", "MQTT send: invalid command/destination/source");
+              return;
+            }
+            if (command == ${cmd_door_open} && !id(door_opener_enabled).state) {
+              ESP_LOGW("siedle", "Door opener is disabled, MQTT send refused");
+              return;
+            }
+            id(siedle_bus).send_message(command, destination, source);

@@ -1,0 +1,15 @@
+# Optional: password protection (HTTP Digest Auth) for the web page of packages/webserver.yaml.
+# Only together with webserver.yaml. Without webserver.yaml this would start a bare ESPHome web server.
+# The browser shows its own login dialog; the dashboard code is unchanged and sends the
+# credentials automatically. Digest keeps the password itself off the network, but the page and
+# the traffic stay unencrypted (plain HTTP) and the ESP32 implementation does not track nonces,
+# so a captured request can be replayed. It keeps casual users in the home network out.
+# The native ESPHome API and OTA keep their own keys and are not affected.
+# secrets.yaml needs web_username and web_password.
+# type is set explicitly because ESPHome 2027.1.0 changes the default from basic to digest.
+# To go back to Basic Auth (password only Base64 encoded), use type: basic.
+web_server:
+  auth:
+    type: digest
+    username: !secret web_username
+    password: !secret web_password

@@ -1,0 +1,51 @@
+# Connection to Home Assistant via the native ESPHome API. Included by siedle-carrier.yaml.
+# Additional time source; SNTP is configured in core.yaml.
+time:
+  - platform: homeassistant
+    id: ha_time
+    timezone: ${timezone}
+    on_time_sync:
+      - lambda: |-
+          id(last_clock_sync_ms) = millis();
+          id(auto_runtime).clock_updated();
+      - script.execute: refresh_auto_state
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+  # No reboot when Home Assistant is gone: the bus functions (auto open, counters) keep running
+  reboot_timeout: 0s
+  actions:
+    # Send any telegram from Home Assistant, e.g. to test commands found in the log.
+    # Values as decimal numbers (0x0C = 12). Door opener telegrams obey "Door opener enabled".
+    - action: send_telegram
+      variables:
+        command: int
+        destination: int
+        source: int
+      then:
+        - lambda: |-
+            if (command == ${cmd_door_open} && !id(door_opener_enabled).state) {
+              ESP_LOGW("siedle", "Door opener is disabled, send_telegram refused");
+              return;
+            }
+            id(siedle_bus).send_message(command, destination, source);
+    # Open the door, e.g. from an automation. Same checks as the Door opener button.
+    - action: open_door
+      then:
+        - script.execute:
+            id: open_door
+            reason: remote
+    # Same, with a reason text (max. 47 bytes) for the device log, "Last activity" (and with it
+    # the Home Assistant logbook) and the activity history on the web page, e.g.
+    #   action: esphome.siedle_bus_open_door_with_reason
+    #   data: {reason: "Parcel service"}
+    # An empty reason behaves like open_door.
+    - action: open_door_with_reason
+      variables:
+        reason: string
+      then:
+        - lambda: id(open_note_request) = siedle_inhome_bus::ActivityHistory::clean_note(reason);
+        - script.execute:
+            id: open_door
+            reason: remote

@@ -1,0 +1,14 @@
+# Optional stairwell light (Treppenhauslicht): button "Light" sends the light telegram
+# (cmd ${cmd_light} to address ${light_addr}) like the light key of the handset.
+# Only useful if your installation has a stairwell light relay on the bus. Off by default;
+# enable in your top-level device YAML:
+# packages:
+#   light: !include packages/light.yaml
+# The web page shows its Treppenhauslicht button only when this package is included.
+button:
+  - platform: template
+    id: light_button
+    name: Light
+    icon: "mdi:lightbulb"
+    on_press:
+      - lambda: id(siedle_bus).send_message(${cmd_light}, ${light_addr}, id(handset_address));
